@@ -98,6 +98,7 @@ def settings() -> Settings:
         redis_url=_redis_url(),
         probe_enabled=False,
         stub_control_enabled=True,
+        admin_token="test-admin-token",
         environment="test",
     )
 
@@ -175,7 +176,7 @@ def seed(db_engine: Engine) -> Callable[..., dict[str, object]]:
 
 @pytest.fixture
 def admin_headers() -> dict[str, str]:
-    return {"X-Actor-Id": "ops-001", "X-Actor-Role": "gateway_admin"}
+    return {"Authorization": "Bearer test-admin-token"}
 
 
 @pytest.fixture

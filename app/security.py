@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hmac
 from dataclasses import dataclass
 
 from fastapi import HTTPException, Request
@@ -12,29 +13,34 @@ class Actor:
 
 
 def require_gateway_admin(request: Request) -> Actor:
-    """Role stub for S2-IAM.
+    """Authorise management writes with a server-side shared secret.
 
-    The identity service is not part of this ticket. Until it lands, the gateway
-    trusts two headers injected by the platform ingress: X-Actor-Id and
-    X-Actor-Role. Only the configured gateway administrator role may change
-    breaker state. The contract is documented in README.
+    The token lives only in the process environment (GW_ADMIN_TOKEN) and is
+    compared in constant time. Client-supplied identity headers are ignored:
+    nothing in this service trusts X-Actor-* or any other caller-controlled
+    identity. Production deployments front the service with S2-IAM, resolve the
+    caller there, and inject this token after authorisation; S2-IAM can replace
+    this dependency without touching the audit or circuit code.
     """
     settings = request.app.state.settings
-    role = (request.headers.get("X-Actor-Role") or "").strip()
-    actor_id = (request.headers.get("X-Actor-Id") or "").strip()
-    if not role:
+    expected = settings.admin_token or ""
+    if not expected:
         raise HTTPException(
             status_code=403,
-            detail={"code": "forbidden", "message": "X-Actor-Role header is required"},
+            detail={"code": "admin_auth_not_configured", "message": "GW_ADMIN_TOKEN is not configured"},
         )
-    if role != settings.admin_role:
+    header = (request.headers.get("Authorization") or "").strip()
+    scheme, _, token = header.partition(" ")
+    token = token.strip()
+    if scheme.lower() != "bearer" or not token:
+        raise HTTPException(
+            status_code=401,
+            detail={"code": "missing_bearer_token", "message": "Authorization: Bearer <token> is required"},
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    if not hmac.compare_digest(token, expected):
         raise HTTPException(
             status_code=403,
-            detail={"code": "forbidden", "message": f"role '{role}' may not change breaker state"},
+            detail={"code": "invalid_admin_token", "message": "bearer token is not valid"},
         )
-    if not actor_id:
-        raise HTTPException(
-            status_code=403,
-            detail={"code": "missing_actor_id", "message": "X-Actor-Id header is required for write operations"},
-        )
-    return Actor(id=actor_id, role=role)
+    return Actor(id="gateway-admin", role=settings.admin_role)

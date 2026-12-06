@@ -22,25 +22,25 @@ def _audit_rows(client) -> list[CircuitAudit]:
         return list(session.execute(select(CircuitAudit)).scalars().all())
 
 
-def test_missing_role_is_forbidden(client, seed):
+def test_missing_bearer_token_is_unauthorized(client, seed):
     seed("atlas", ("atlas-mini",))
     response = client.post(
         "/api/gw/circuits/atlas/atlas-mini/force-open",
         json={"reason": "drill"},
     )
-    assert response.status_code == 403
-    assert response.json()["detail"]["code"] == "forbidden"
+    assert response.status_code == 401
+    assert response.json()["detail"]["code"] == "missing_bearer_token"
 
 
-def test_non_admin_role_is_forbidden(client, seed):
+def test_wrong_bearer_token_is_forbidden(client, seed):
     seed("atlas", ("atlas-mini",))
     response = client.post(
         "/api/gw/circuits/atlas/atlas-mini/force-open",
         json={"reason": "drill"},
-        headers={"X-Actor-Id": "viewer-1", "X-Actor-Role": "viewer"},
+        headers={"Authorization": "Bearer wrong-token"},
     )
     assert response.status_code == 403
-    assert "viewer" in response.json()["detail"]["message"]
+    assert response.json()["detail"]["code"] == "invalid_admin_token"
 
 
 def test_reason_is_required(client, seed, admin_headers):
@@ -89,7 +89,7 @@ def test_force_open_then_reset_with_audit(client, seed, admin_headers):
     audit = _audit_rows(client)
     assert len(audit) == 1
     assert audit[0].action == "force_open"
-    assert audit[0].actor == "ops-001"
+    assert audit[0].actor == "gateway-admin"
     assert audit[0].reason == "vendor incident drill"
     assert audit[0].before_state == "closed"
     assert audit[0].after_state == "open"

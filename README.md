@@ -1,6 +1,6 @@
 # clawhunt-2142-health-probe
 
-会员空间平台模型网关的「厂商健康探测 + 熔断状态查询 + 手动干预」服务。服务按固定间隔对每个启用的厂商模型发起一次最小调用，把延迟与失败样本写入 Redis 滚动窗口，对外提供健康查询、熔断强制打开/恢复、审计查询，以及部署编排使用的存活/就绪探针。另提供一个最小路由入口 `POST /api/gw/route`：按固定顺序取第一个未熔断模型发起真实调用，用于验证手动熔断后流量确实落到备用模型。
+会员空间平台模型网关的「厂商健康探测 + 熔断状态查询 + 手动干预」服务。服务按固定间隔对每个启用的厂商模型发起一次最小调用，把延迟与失败样本写入 Redis 滚动窗口，对外提供健康查询、熔断强制打开/恢复、审计查询，以及部署编排使用的存活/就绪探针。本服务不接收、不转发用户 prompt 或任何用户内容；探测只用固定合成提示词，管理写操作要求服务端共享密钥。
 
 - 技术栈：Python 3.11+、FastAPI、SQLAlchemy 2、Alembic、PostgreSQL 16、Redis
 - 默认适配器：可编程 Stub 厂商（离线可测）；生产可切换为 OpenAI 兼容 HTTP 适配器
@@ -29,20 +29,19 @@
 │   ├── audit.py                        # 审计落库 + Redis 列表镜像
 │   ├── usage.py                        # 用量记录与 gw.health 汇总
 │   ├── security.py                     # 网关管理员角色校验（IAM 桩）
-│   ├── routing.py                      # 按熔断状态过滤可路由模型
+│   ├── routing.py                      # 路由候选过滤库函数（按熔断状态跳过 open；不对外暴露 HTTP）
 │   ├── schemas.py                      # 请求体模型
 │   ├── cli.py                          # seed / probe-once / health 三个运维子命令
 │   ├── api/
 │   │   ├── health.py                   # /healthz /readyz /api/gw/health/providers /api/gw/usage/summary
 │   │   ├── circuits.py                 # force-open / reset / audit（路径参数白名单校验）
-│   │   ├── route.py                    # /api/gw/route：按熔断状态选模型并真实调用
 │   │   └── stub.py                     # 测试与演示用的厂商脚本接口（默认关闭）
 │   └── providers/
 │       ├── base.py                     # ProviderClient 抽象与 Completed/ProviderError
 │       ├── stub.py                     # 可编程 Stub 厂商（断言调用次数、提示词、max_tokens）
 │       ├── http.py                     # OpenAI 兼容 /v1/chat/completions 适配器
 │       └── registry.py                 # 依据数据库厂商行构建适配器注册表
-├── tests/                              # 53 个用例，覆盖探测、窗口、熔断、审计、就绪、并发、真实 HTTP 路由、参数与身份安全
+├── tests/                              # 56 个用例，覆盖探测、窗口、熔断、审计、就绪、并发、路由选型、参数与身份安全
 ├── requirements.txt
 ├── pyproject.toml
 └── .env.example
@@ -88,6 +87,8 @@ python -m app.cli seed
 ```bash
 export GW_PROVIDERS_MODE=stub
 export GW_PROBE_ENABLED=true
+# 管理面共享密钥，自行生成一段随机值；未设置时 force-open/reset/audit 一律 403
+export GW_ADMIN_TOKEN='<generate-a-long-random-secret>'
 uvicorn app.main:app --port 8000
 ```
 
@@ -141,6 +142,7 @@ python -m app.cli health
 | `GW_CIRCUIT_OPEN_SECONDS` | `60` | force-open 默认保持时长 |
 | `GW_CIRCUIT_KEY_TEMPLATE` | `gw:cb:{provider}:{model}` | 与网关运行时共享的熔断键模板 |
 | `GW_ADMIN_ROLE` | `gateway_admin` | 允许手动干预的角色名 |
+| `GW_ADMIN_TOKEN` | 空（写接口不可用） | 管理写操作的共享密钥；仅从环境变量读取，不落仓库；缺失时 force-open/reset/audit 返回 403 |
 | `GW_AUDIT_LIST_KEY` | `gw:circuit:audit` | 审计 Redis 列表键，最多保留 500 条 |
 | `GW_PROVIDERS_MODE` | `stub` | `stub` 或 `http` |
 | `GW_STUB_CONTROL_ENABLED` | `false` | 是否开放 `/_stub/*` 编程接口（仅测试环境） |
@@ -163,7 +165,7 @@ python -m pytest
 
 ```text
 .....................................................                    [100%]
-53 passed in 60.12s
+56 passed in 57.32s
 ```
 
 关键用例与覆盖点：
@@ -178,9 +180,9 @@ python -m pytest
 | `tests/test_readyz.py` | 全部就绪 200、无模型 503、全部熔断 503、DB 不可达 503、Redis 不可达 503、healthz 恒 200 |
 | `tests/test_routing.py` | open 模型被排除、全部 open 无可选、half-open 仍可路由 |
 | `tests/test_stub_control.py` | 编程式厂商驱动真实探测链路、stub 控制面默认关闭 |
-| `tests/test_route_integration.py` | 起真实 uvicorn 服务走 HTTP：force-open 后 `/api/gw/route` 命中备用模型，主模型厂商桩调用次数为 0；全部熔断时 503 |
+| `tests/test_route_integration.py` | 起本地 HTTP 桩厂商：force-open 后 `select_route` 选中备用模型并发出真实 HTTP 调用，主模型厂商调用次数为 0、固定 probe 提示词、max_tokens=1；全部熔断时无候选；`/api/gw/route` 不存在（404） |
 | `tests/test_param_validation.py` | provider/model 白名单：空格、`*`、`..`、斜杠注入均 422，且 Redis 不产生新键 |
-| `tests/test_security.py` | 写操作缺少 Actor-Id、空白 Actor-Id、非管理员角色均 403 |
+| `tests/test_security.py` | 仅身份头 401、缺 Authorization 401（带 WWW-Authenticate）、Basic 401、错 token 403、正确 token 200 且审计 actor=gateway-admin |
 
 ## 5. Redis 键设计
 
@@ -255,7 +257,7 @@ Redis 不可达时 `models.circuit_check` 为 `skipped`，模型可用性按“�
 
 ### 6.4 `POST /api/gw/circuits/{provider}/{model}/force-open`
 
-请求头（IAM 桩）：`X-Actor-Id`、`X-Actor-Role: gateway_admin`。
+请求头：`Authorization: Bearer <GW_ADMIN_TOKEN>`。密钥只从服务端环境变量读取；缺失或不是 Bearer 格式返回 401 `missing_bearer_token`，密钥不匹配返回 403 `invalid_admin_token`，服务端未配置密钥返回 403 `admin_auth_not_configured`。本服务不读取、不信任 `X-Actor-*` 等客户端自带身份头。
 
 请求体：
 
@@ -263,7 +265,15 @@ Redis 不可达时 `models.circuit_check` 为 `skipped`，模型可用性按“�
 {"reason": "vendor latency incident", "ttl_seconds": 120}
 ```
 
-`reason` 必填且不能为空白；缺失/空白返回 400 `reason_required`，超过 500 字符返回 422 `reason_too_long`，`ttl_seconds` 非正数返回 422。无管理员角色或 `X-Actor-Id` 为空返回 403，未知模型返回 404。
+`reason` 必填且不能为空白；缺失/空白返回 400 `reason_required`，超过 500 字符返回 422 `reason_too_long`，`ttl_seconds` 非正数返回 422。鉴权失败见上，未知模型返回 404。
+
+真实鉴权响应（curl 实测）：
+
+```text
+POST .../force-open（无 Authorization）      -> 401 WWW-Authenticate: Bearer {"detail":{"code":"missing_bearer_token"}}
+POST .../force-open（Bearer wrong-token）    -> 403 {"detail":{"code":"invalid_admin_token"}}
+POST .../force-open（仅 X-Actor-* 身份头）   -> 401 {"detail":{"code":"missing_bearer_token"}}
+```
 
 路径参数先过白名单再拼 Redis 键：`provider` 与 `model` 必须匹配 `^[A-Za-z0-9._-]{1,64}$`，且不允许 `.`/`..` 这类点段。不合法（空格、`*`、斜杠、`../` 注入等）返回 422 `invalid_identifier`，不会向 Redis 写入任何键；`reset` 端点同样校验。
 
@@ -289,21 +299,9 @@ Redis 不可达时 `models.circuit_check` 为 `skipped`，模型可用性按“�
 {"feature_code": "gw.health", "since": "...", "items": [{"feature_code": "gw.health", "provider": "atlas", "model": "atlas-mini", "calls": 2, "tokens": 10, "failures": 0}]}
 ```
 
-### 6.8 `POST /api/gw/route`（最小路由入口）
+### 6.8 路由选型库函数（非对外接口）
 
-按 `provider`、`model` 名称升序取候选，跳过熔断状态为 `open` 的模型，对第一个可用者发起一次真实调用（走与探测相同的 `ProviderClient` 适配器）：
-
-```json
-{"prompt": "Reply with the single character k.", "max_tokens": 1}
-```
-
-真实响应（`atlas-mini` 被手动 force-open 后）：
-
-```json
-{"provider": "atlas", "model": "atlas-standard", "fallback_used": true, "skipped_open": [{"provider": "atlas", "model": "atlas-mini", "state": "open"}], "candidates": ["atlas/atlas-standard", "beacon/beacon-lite"], "text": "k", "latency_ms": 0.4}
-```
-
-全部候选熔断时返回 503 `no_route_available`；厂商调用失败返回 502 `upstream_error`。该端点用于验收「熔断后流量切换」与线上快速验证，不承担重试、配额与计费职责（见 §10）。
+本服务没有对外路由端点，也**不接收用户 prompt**。手动熔断后的流量切换由网关运行时（2137）读取共享熔断键完成；本仓库只提供库函数 `app/routing.py:select_route`（入参为数据库会话、厂商客户端与配置，无任何用户内容），返回候选顺序与实际选中项，不发起调用。`tests/test_route_integration.py` 用本地 HTTP 桩厂商演示该链路：force-open 后选中 `atlas/atlas-standard`，由调用方用 `HttpProvider.complete` 发出一次固定探针调用，主模型厂商调用次数为 0。生产网关不得把用户请求交给本服务中转（见 §10）。
 
 ## 7. 对接点说明
 
@@ -321,11 +319,11 @@ Redis 不可达时 `models.circuit_check` 为 `skipped`，模型可用性按“�
 
 每次探测写一行 `gw_usage_record`：`feature_code=gw.health`、`max_tokens=1`、`is_probe=true`、成功/失败与错误码、耗时。用量汇总服务可按 `feature_code + provider + model + created_at` 聚合，无需解析 Redis。`org_id`/`site_id` 在探测场景为空，若平台要求必填，可在 `record_usage` 调用处透传租户上下文。
 
-### 7.3 身份与角色（S2-IAM 桩）
+### 7.3 管理面认证（S2-IAM 对接点）
 
-接口契约（当前为角色桩）：写操作（force-open / reset）必须同时带 `X-Actor-Id`（非空）与 `X-Actor-Role: gateway_admin`，缺任一项或角色不符一律 403，错误码分别为 `missing_actor_id` / `forbidden`。审计写入使用解析出的 `actor.id` 与 `actor.role`，数据库与 Redis 镜像字段一致。
+接口契约：所有管理写操作（force-open、reset）与审计查询要求 `Authorization: Bearer <GW_ADMIN_TOKEN>`。`GW_ADMIN_TOKEN` 只从环境变量读取、不写入仓库与数据库；比较使用 `hmac.compare_digest`，避免时序侧信道。缺失/格式错误返回 401（带 `WWW-Authenticate: Bearer`），不匹配返回 403，服务端未配置返回 403 `admin_auth_not_configured`（默认即不可用，需显式配置后才开放管理面）。
 
-生产接入 S2-IAM 时：由网关在鉴权后注入可信的调用方身份，**移除公网可直接伪造 `X-Actor-*` 头的入口**，并用 IAM 令牌解析结果替换 `app/security.py:14` 的 `require_gateway_admin`；审计与业务代码无需改动。
+生产由 S2-IAM 在鉴权后解析令牌并注入服务端共享密钥，**本服务不解析 JWT、不信任任何客户端自带身份头**（`X-Actor-Id` / `X-Actor-Role` 一律忽略）。审计操作人固定记为 `gateway-admin`、角色取 `GW_ADMIN_ROLE`；若需记录真实操作人，应在 IAM 侧审计或由网关注入经签名的身份断言后再扩展 `app/security.py`。密钥轮换需重启进程（启动时加载）。
 
 ### 7.4 厂商调用适配器
 
@@ -342,16 +340,16 @@ Redis 不可达时 `models.circuit_check` 为 `skipped`，模型可用性按“�
 | Redis 存最近延迟、5 分钟错误率、最近错误码 | `app/health_metrics.py:28` `record_probe`、`:65` `read_probe_health` | `test_metrics.py`、`test_health_api.py::test_providers_endpoint_reports_probe_measurements` | passed |
 | `GET /api/gw/health/providers` 返回探测与熔断状态、剩余秒数 | `app/health.py:49` `build_provider_rows`、`app/api/health.py:42` | `test_health_api.py`、`test_circuits_api.py::test_expired_open_window_reads_as_half_open` | passed |
 | 熔断状态读取兼容 2137 的 `gw:cb:{provider}:{model}` | `app/circuits.py:129` `read_circuit` | `test_circuits_api.py::test_reads_plain_string_key_from_other_writer`、`::test_read_circuit_handles_missing_key` | passed |
-| force-open 仅网关管理员，必须填原因，写审计（操作人/动作/原因/时间/前后状态） | `app/api/circuits.py:48` `force_open`、`app/audit.py:12` `write_audit`、`app/security.py:14` | `test_circuits_api.py::test_missing_role_is_forbidden`、`::test_non_admin_role_is_forbidden`、`::test_reason_is_required`、`::test_force_open_then_reset_with_audit` | passed |
+| force-open 仅网关管理员，必须填原因，写审计（操作人/动作/原因/时间/前后状态） | `app/api/circuits.py:48` `force_open`、`app/audit.py:12` `write_audit`、`app/security.py` `require_gateway_admin` | `test_circuits_api.py::test_missing_bearer_token_is_unauthorized`、`::test_invalid_admin_token_is_forbidden`、`::test_reason_is_required`、`::test_force_open_then_reset_with_audit` | passed |
 | force-open 后 open 剩余秒数正确，reset 回 closed | `app/circuits.py:182` `apply_force_open`、`:216` `apply_reset` | `test_circuits_api.py::test_force_open_then_reset_with_audit` | passed |
 | force-open 单模型不影响其他模型 | `app/circuits.py` 按键隔离、`app/routing.py:14` | `test_circuits_api.py::test_force_open_only_affects_target_model`、`test_routing.py` | passed |
 | 全部模型熔断时 `/readyz` 503、`/healthz` 200 | `app/health.py:108` `collect_readiness`、`app/api/health.py:19/32` | `test_readyz.py::test_readyz_fails_when_every_circuit_is_open`、`::test_readyz_fails_when_no_model_is_configured` | passed |
 | DB/Redis 不可达时 `/readyz` 503 并列出失败项 | `app/health.py:108` | `test_readyz.py::test_readyz_fails_when_database_is_down`、`::test_readyz_fails_when_cache_is_down` | passed |
 | 并发探测 | `app/probes.py:134` 信号量 + `asyncio.gather` | `test_probe_round.py::test_round_probes_models_concurrently`（6 模型，调用发起间隔 <200ms） | passed |
 | 422 负例 | `app/schemas.py`、`app/api/circuits.py:19` | `test_circuits_api.py::test_reason_is_required`（超长 422）、`::test_ttl_validation` | passed |
-| force-open 后真实流量切到备用模型（AC1） | `app/api/route.py:20` `route_completion`、`app/routing.py:14` `candidate_order` | `test_route_integration.py::test_force_open_moves_real_http_traffic_to_backup`（真实 uvicorn + HTTP） | passed（单文件 2 passed in 16.77s） |
+| force-open 后真实流量切到备用模型（AC1） | `app/routing.py` `select_route` + `app/providers/http.py` `HttpProvider.complete`（库函数，无对外端点） | `test_route_integration.py::test_force_open_sends_provider_client_to_backup_vendor`（本地 HTTP 桩厂商，断言主模型 0 次调用、备用模型收到固定探针） | passed（与 test_security 合并 8 passed in 11.58s） |
 | provider/model 路径参数白名单，非法值 422 且不写 Redis | `app/api/circuits.py:22` `_validate_identifier` | `test_param_validation.py`（空格、`*`、`..`、斜杠注入、超长） | passed |
-| 写操作要求非空 Actor-Id 且角色为 gateway_admin | `app/security.py:14` `require_gateway_admin` | `test_security.py`（缺 Actor-Id、空白 Actor-Id、非管理员角色） | passed |
+| 写操作要求服务端共享密钥，客户端身份头不被信任 | `app/security.py` `require_gateway_admin`、`app/config.py` `admin_token` | `test_security.py` 5 例（仅身份头 401、缺 Authorization 401、Basic 401、错 token 403、正确 token 200） | passed |
 
 说明：订单验收条目要求“force-open 未填写原因返回 400”，实现按 400 返回；422 用于字段格式非法（原因超长、TTL 非正）。
 
@@ -372,12 +370,12 @@ curl -s "$GW_BASE/api/gw/health/providers" | jq '.providers[] | {provider, model
 ```bash
 curl -s -X POST "$GW_BASE/api/gw/circuits/atlas/atlas-mini/force-open" \
   -H 'Content-Type: application/json' \
-  -H 'X-Actor-Id: ops-001' -H 'X-Actor-Role: gateway_admin' \
+  -H "Authorization: Bearer $GW_ADMIN_TOKEN" \
   -d '{"reason": "vendor latency incident", "ttl_seconds": 300}'
 
 curl -s -X POST "$GW_BASE/api/gw/circuits/atlas/atlas-mini/reset" \
   -H 'Content-Type: application/json' \
-  -H 'X-Actor-Id: ops-001' -H 'X-Actor-Role: gateway_admin' \
+  -H "Authorization: Bearer $GW_ADMIN_TOKEN" \
   -d '{"reason": "vendor recovered"}'
 ```
 
@@ -409,7 +407,7 @@ curl -s -X POST "$GW_BASE/api/gw/circuits/atlas/atlas-mini/reset" \
 - **Redis 3.0 约束**：为兼容现网 3.0.504，代码固定 RESP2、避免多字段 HSET 与新命令；升级到 Redis 6+ 后可放开这些限制。
 - **自动熔断不在本单范围**：本单负责探测、查询与手动干预；阈值触发的自动开断由网关运行时（2137）写入共享键。两服务同时写同一键时需要约定以谁为准，联调阶段需确认。
 - **无样本时错误率为 null**：前端/告警需把 `null` 当作“未知”，不要按 0 处理。
-- **认证是角色桩**：`X-Actor-*` 头由调用方提供，只校验“非空 + 角色等于 gateway_admin”，不校验签名。生产必须由 S2-IAM 网关注入并移除公网可伪造入口；否则任何能直达该服务的调用方都能伪造管理员头。
-- **route 入口范围有限**：`POST /api/gw/route` 只做“按顺序跳过 open”的一次调用，不重试、不写用量、不做配额与租户隔离；上游报错直接 502 返回，不会在同一请求内自动换下一个厂商。生产路由与计费仍归网关核心（2137）。
+- **认证是共享密钥**：写接口只认 `Authorization: Bearer <GW_ADMIN_TOKEN>`，不解析 JWT、不接受客户端身份头；密钥只从环境变量读取、不落仓库，轮换需重启。若密钥泄露，任何能直达管理面的人都能手动熔断，必须限制管理面网络暴露并由 S2-IAM 侧审计真实操作人。
+- **不承担用户流量**：本服务没有对外路由端点，不接收用户 prompt 或用户内容，探测与路由演示只用固定合成提示词；不做重试、配额与计费。生产路由仍归网关核心（2137）。
 - **键名长度**：provider/model 白名单限长 64 字符，超长配置无法通过手动干预接口操作（需先改配置）。
 - **HTTP 适配器超时**：`HttpProvider` 客户端固定 10 秒，探测层再用 `GW_PROBE_TIMEOUT_SECONDS` 收紧；两者不一致时以更短者为准。

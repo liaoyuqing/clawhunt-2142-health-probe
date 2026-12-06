@@ -12,11 +12,6 @@ class ResetRequest(BaseModel):
     reason: str | None = None
 
 
-class RouteRequest(BaseModel):
-    prompt: str | None = Field(default=None, max_length=2000)
-    max_tokens: int = Field(default=1, ge=1, le=64)
-
-
 class StubOutcomeSpec(BaseModel):
     ok: bool = True
     latency_ms: float = Field(default=0.0, ge=0, le=30000)

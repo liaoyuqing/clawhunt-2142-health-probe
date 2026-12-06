@@ -6,7 +6,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 
-from app.api import circuits, health, route, stub
+from app.api import circuits, health, stub
 from app.config import Settings, get_settings
 from app.db import build_engine, build_session_factory
 from app.probes import ProbeScheduler, ProbeService
@@ -70,7 +70,6 @@ def create_app(
     application.state.settings = settings
     application.include_router(health.router)
     application.include_router(circuits.router)
-    application.include_router(route.router)
     application.include_router(stub.router)
     return application
 
