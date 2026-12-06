@@ -32,4 +32,9 @@ def require_gateway_admin(request: Request) -> Actor:
             status_code=403,
             detail={"code": "forbidden", "message": f"role '{role}' may not change breaker state"},
         )
-    return Actor(id=actor_id or "unknown", role=role)
+    if not actor_id:
+        raise HTTPException(
+            status_code=403,
+            detail={"code": "missing_actor_id", "message": "X-Actor-Id header is required for write operations"},
+        )
+    return Actor(id=actor_id, role=role)

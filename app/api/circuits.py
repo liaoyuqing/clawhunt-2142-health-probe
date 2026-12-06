@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import re
+
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -14,6 +16,27 @@ from app.security import Actor, require_gateway_admin
 router = APIRouter(prefix="/api/gw/circuits")
 
 MAX_REASON_LENGTH = 500
+IDENTIFIER_PATTERN = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+
+
+def _validate_identifier(value: str, field: str) -> str:
+    """Reject anything that must not be interpolated into a Redis key.
+
+    Redis keys are built as gw:cb:{provider}:{model}; only a narrow, documented
+    identifier charset is accepted and dot-segments are refused explicitly so a
+    caller cannot navigate the key space with ``..``.
+    """
+    text = value or ""
+    if text in {".", ".."} or IDENTIFIER_PATTERN.fullmatch(text) is None:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "code": "invalid_identifier",
+                "field": field,
+                "message": f"{field} must match ^[A-Za-z0-9._-]{{1,64}}$ and must not be a dot-segment",
+            },
+        )
+    return text
 
 
 def _require_reason(reason: str | None) -> str:
@@ -44,7 +67,7 @@ def _ensure_model(session: Session, provider: str, model: str) -> None:
         )
 
 
-@router.post("/{provider}/{model}/force-open")
+@router.post("/{provider}/{model:path}/force-open")
 def force_open(
     provider: str,
     model: str,
@@ -54,6 +77,8 @@ def force_open(
     session: Session = Depends(get_session),
 ) -> dict[str, object]:
     """Open the breaker manually. The reason is mandatory and audited."""
+    _validate_identifier(provider, "provider")
+    _validate_identifier(model, "model")
     reason = _require_reason(payload.reason)
     _ensure_model(session, provider, model)
     state = request.app.state
@@ -95,7 +120,7 @@ def force_open(
     }
 
 
-@router.post("/{provider}/{model}/reset")
+@router.post("/{provider}/{model:path}/reset")
 def reset(
     provider: str,
     model: str,
@@ -105,6 +130,8 @@ def reset(
     session: Session = Depends(get_session),
 ) -> dict[str, object]:
     """Close the breaker manually. The reason is mandatory and audited."""
+    _validate_identifier(provider, "provider")
+    _validate_identifier(model, "model")
     reason = _require_reason(payload.reason)
     _ensure_model(session, provider, model)
     state = request.app.state

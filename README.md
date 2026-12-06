@@ -1,6 +1,6 @@
 # clawhunt-2142-health-probe
 
-会员空间平台模型网关的「厂商健康探测 + 熔断状态查询 + 手动干预」服务。服务按固定间隔对每个启用的厂商模型发起一次最小调用，把延迟与失败样本写入 Redis 滚动窗口，对外提供健康查询、熔断强制打开/恢复、审计查询，以及部署编排使用的存活/就绪探针。
+会员空间平台模型网关的「厂商健康探测 + 熔断状态查询 + 手动干预」服务。服务按固定间隔对每个启用的厂商模型发起一次最小调用，把延迟与失败样本写入 Redis 滚动窗口，对外提供健康查询、熔断强制打开/恢复、审计查询，以及部署编排使用的存活/就绪探针。另提供一个最小路由入口 `POST /api/gw/route`：按固定顺序取第一个未熔断模型发起真实调用，用于验证手动熔断后流量确实落到备用模型。
 
 - 技术栈：Python 3.11+、FastAPI、SQLAlchemy 2、Alembic、PostgreSQL 16、Redis
 - 默认适配器：可编程 Stub 厂商（离线可测）；生产可切换为 OpenAI 兼容 HTTP 适配器
@@ -34,14 +34,15 @@
 │   ├── cli.py                          # seed / probe-once / health 三个运维子命令
 │   ├── api/
 │   │   ├── health.py                   # /healthz /readyz /api/gw/health/providers /api/gw/usage/summary
-│   │   ├── circuits.py                 # force-open / reset / audit
+│   │   ├── circuits.py                 # force-open / reset / audit（路径参数白名单校验）
+│   │   ├── route.py                    # /api/gw/route：按熔断状态选模型并真实调用
 │   │   └── stub.py                     # 测试与演示用的厂商脚本接口（默认关闭）
 │   └── providers/
 │       ├── base.py                     # ProviderClient 抽象与 Completed/ProviderError
 │       ├── stub.py                     # 可编程 Stub 厂商（断言调用次数、提示词、max_tokens）
 │       ├── http.py                     # OpenAI 兼容 /v1/chat/completions 适配器
 │       └── registry.py                 # 依据数据库厂商行构建适配器注册表
-├── tests/                              # 37 个用例，覆盖探测、窗口、熔断、审计、就绪、并发
+├── tests/                              # 53 个用例，覆盖探测、窗口、熔断、审计、就绪、并发、真实 HTTP 路由、参数与身份安全
 ├── requirements.txt
 ├── pyproject.toml
 └── .env.example
@@ -161,8 +162,8 @@ python -m pytest
 本机真实运行结果：
 
 ```text
-.....................................                                    [100%]
-37 passed in 49.03s
+.....................................................                    [100%]
+53 passed in 60.12s
 ```
 
 关键用例与覆盖点：
@@ -177,6 +178,9 @@ python -m pytest
 | `tests/test_readyz.py` | 全部就绪 200、无模型 503、全部熔断 503、DB 不可达 503、Redis 不可达 503、healthz 恒 200 |
 | `tests/test_routing.py` | open 模型被排除、全部 open 无可选、half-open 仍可路由 |
 | `tests/test_stub_control.py` | 编程式厂商驱动真实探测链路、stub 控制面默认关闭 |
+| `tests/test_route_integration.py` | 起真实 uvicorn 服务走 HTTP：force-open 后 `/api/gw/route` 命中备用模型，主模型厂商桩调用次数为 0；全部熔断时 503 |
+| `tests/test_param_validation.py` | provider/model 白名单：空格、`*`、`..`、斜杠注入均 422，且 Redis 不产生新键 |
+| `tests/test_security.py` | 写操作缺少 Actor-Id、空白 Actor-Id、非管理员角色均 403 |
 
 ## 5. Redis 键设计
 
@@ -259,7 +263,9 @@ Redis 不可达时 `models.circuit_check` 为 `skipped`，模型可用性按“�
 {"reason": "vendor latency incident", "ttl_seconds": 120}
 ```
 
-`reason` 必填且不能为空白；缺失/空白返回 400 `reason_required`，超过 500 字符返回 422 `reason_too_long`，`ttl_seconds` 非正数返回 422。无管理员角色返回 403，未知模型返回 404。
+`reason` 必填且不能为空白；缺失/空白返回 400 `reason_required`，超过 500 字符返回 422 `reason_too_long`，`ttl_seconds` 非正数返回 422。无管理员角色或 `X-Actor-Id` 为空返回 403，未知模型返回 404。
+
+路径参数先过白名单再拼 Redis 键：`provider` 与 `model` 必须匹配 `^[A-Za-z0-9._-]{1,64}$`，且不允许 `.`/`..` 这类点段。不合法（空格、`*`、斜杠、`../` 注入等）返回 422 `invalid_identifier`，不会向 Redis 写入任何键；`reset` 端点同样校验。
 
 真实响应（节选）：
 
@@ -283,6 +289,22 @@ Redis 不可达时 `models.circuit_check` 为 `skipped`，模型可用性按“�
 {"feature_code": "gw.health", "since": "...", "items": [{"feature_code": "gw.health", "provider": "atlas", "model": "atlas-mini", "calls": 2, "tokens": 10, "failures": 0}]}
 ```
 
+### 6.8 `POST /api/gw/route`（最小路由入口）
+
+按 `provider`、`model` 名称升序取候选，跳过熔断状态为 `open` 的模型，对第一个可用者发起一次真实调用（走与探测相同的 `ProviderClient` 适配器）：
+
+```json
+{"prompt": "Reply with the single character k.", "max_tokens": 1}
+```
+
+真实响应（`atlas-mini` 被手动 force-open 后）：
+
+```json
+{"provider": "atlas", "model": "atlas-standard", "fallback_used": true, "skipped_open": [{"provider": "atlas", "model": "atlas-mini", "state": "open"}], "candidates": ["atlas/atlas-standard", "beacon/beacon-lite"], "text": "k", "latency_ms": 0.4}
+```
+
+全部候选熔断时返回 503 `no_route_available`；厂商调用失败返回 502 `upstream_error`。该端点用于验收「熔断后流量切换」与线上快速验证，不承担重试、配额与计费职责（见 §10）。
+
 ## 7. 对接点说明
 
 ### 7.1 与 2137 共享熔断键
@@ -301,7 +323,9 @@ Redis 不可达时 `models.circuit_check` 为 `skipped`，模型可用性按“�
 
 ### 7.3 身份与角色（S2-IAM 桩）
 
-`app/security.py` 从 `X-Actor-Id`、`X-Actor-Role` 读取操作人，角色必须等于 `GW_ADMIN_ROLE`。真实接入时替换 `require_gateway_admin` 依赖即可，审计写入接口保持不变（`write_audit(actor, role, ...)`）。
+接口契约（当前为角色桩）：写操作（force-open / reset）必须同时带 `X-Actor-Id`（非空）与 `X-Actor-Role: gateway_admin`，缺任一项或角色不符一律 403，错误码分别为 `missing_actor_id` / `forbidden`。审计写入使用解析出的 `actor.id` 与 `actor.role`，数据库与 Redis 镜像字段一致。
+
+生产接入 S2-IAM 时：由网关在鉴权后注入可信的调用方身份，**移除公网可直接伪造 `X-Actor-*` 头的入口**，并用 IAM 令牌解析结果替换 `app/security.py:14` 的 `require_gateway_admin`；审计与业务代码无需改动。
 
 ### 7.4 厂商调用适配器
 
@@ -325,6 +349,9 @@ Redis 不可达时 `models.circuit_check` 为 `skipped`，模型可用性按“�
 | DB/Redis 不可达时 `/readyz` 503 并列出失败项 | `app/health.py:108` | `test_readyz.py::test_readyz_fails_when_database_is_down`、`::test_readyz_fails_when_cache_is_down` | passed |
 | 并发探测 | `app/probes.py:134` 信号量 + `asyncio.gather` | `test_probe_round.py::test_round_probes_models_concurrently`（6 模型，调用发起间隔 <200ms） | passed |
 | 422 负例 | `app/schemas.py`、`app/api/circuits.py:19` | `test_circuits_api.py::test_reason_is_required`（超长 422）、`::test_ttl_validation` | passed |
+| force-open 后真实流量切到备用模型（AC1） | `app/api/route.py:20` `route_completion`、`app/routing.py:14` `candidate_order` | `test_route_integration.py::test_force_open_moves_real_http_traffic_to_backup`（真实 uvicorn + HTTP） | passed（单文件 2 passed in 16.77s） |
+| provider/model 路径参数白名单，非法值 422 且不写 Redis | `app/api/circuits.py:22` `_validate_identifier` | `test_param_validation.py`（空格、`*`、`..`、斜杠注入、超长） | passed |
+| 写操作要求非空 Actor-Id 且角色为 gateway_admin | `app/security.py:14` `require_gateway_admin` | `test_security.py`（缺 Actor-Id、空白 Actor-Id、非管理员角色） | passed |
 
 说明：订单验收条目要求“force-open 未填写原因返回 400”，实现按 400 返回；422 用于字段格式非法（原因超长、TTL 非正）。
 
@@ -382,5 +409,7 @@ curl -s -X POST "$GW_BASE/api/gw/circuits/atlas/atlas-mini/reset" \
 - **Redis 3.0 约束**：为兼容现网 3.0.504，代码固定 RESP2、避免多字段 HSET 与新命令；升级到 Redis 6+ 后可放开这些限制。
 - **自动熔断不在本单范围**：本单负责探测、查询与手动干预；阈值触发的自动开断由网关运行时（2137）写入共享键。两服务同时写同一键时需要约定以谁为准，联调阶段需确认。
 - **无样本时错误率为 null**：前端/告警需把 `null` 当作“未知”，不要按 0 处理。
-- **认证是角色桩**：`X-Actor-*` 头由调用方提供，生产必须由 S2-IAM 网关注入并移除对公网的可伪造入口。
+- **认证是角色桩**：`X-Actor-*` 头由调用方提供，只校验“非空 + 角色等于 gateway_admin”，不校验签名。生产必须由 S2-IAM 网关注入并移除公网可伪造入口；否则任何能直达该服务的调用方都能伪造管理员头。
+- **route 入口范围有限**：`POST /api/gw/route` 只做“按顺序跳过 open”的一次调用，不重试、不写用量、不做配额与租户隔离；上游报错直接 502 返回，不会在同一请求内自动换下一个厂商。生产路由与计费仍归网关核心（2137）。
+- **键名长度**：provider/model 白名单限长 64 字符，超长配置无法通过手动干预接口操作（需先改配置）。
 - **HTTP 适配器超时**：`HttpProvider` 客户端固定 10 秒，探测层再用 `GW_PROBE_TIMEOUT_SECONDS` 收紧；两者不一致时以更短者为准。
