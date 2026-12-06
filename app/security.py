@@ -24,6 +24,7 @@ def require_gateway_admin(request: Request) -> Actor:
     """
     settings = request.app.state.settings
     expected = settings.admin_token or ""
+    previous = settings.admin_token_previous or ""
     if not expected:
         raise HTTPException(
             status_code=403,
@@ -38,7 +39,9 @@ def require_gateway_admin(request: Request) -> Actor:
             detail={"code": "missing_bearer_token", "message": "Authorization: Bearer <token> is required"},
             headers={"WWW-Authenticate": "Bearer"},
         )
-    if not hmac.compare_digest(token, expected):
+    matches_current = hmac.compare_digest(token, expected)
+    matches_previous = bool(previous) and hmac.compare_digest(token, previous)
+    if not (matches_current or matches_previous):
         raise HTTPException(
             status_code=403,
             detail={"code": "invalid_admin_token", "message": "bearer token is not valid"},

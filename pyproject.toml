@@ -3,6 +3,7 @@ asyncio_mode = "auto"
 testpaths = ["tests"]
 addopts = "-q"
 filterwarnings = ["ignore::DeprecationWarning"]
+markers = ["unit: pure in-process test, no PostgreSQL or Redis connection"]
 
 [tool.ruff]
 line-length = 120

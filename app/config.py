@@ -48,6 +48,7 @@ class Settings(BaseSettings):
     circuit_key_template: str = "gw:cb:{provider}:{model}"
     admin_role: str = "gateway_admin"
     admin_token: str = ""
+    admin_token_previous: str = ""
     audit_list_key: str = "gw:circuit:audit"
     audit_redis_enabled: bool = True
 

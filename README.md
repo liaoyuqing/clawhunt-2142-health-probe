@@ -41,7 +41,7 @@
 │       ├── stub.py                     # 可编程 Stub 厂商（断言调用次数、提示词、max_tokens）
 │       ├── http.py                     # OpenAI 兼容 /v1/chat/completions 适配器
 │       └── registry.py                 # 依据数据库厂商行构建适配器注册表
-├── tests/                              # 56 个用例，覆盖探测、窗口、熔断、审计、就绪、并发、路由选型、参数与身份安全
+├── tests/                              # 59 个用例，覆盖探测、窗口、熔断、审计、就绪、并发、路由选型、用量归属、参数与身份安全
 ├── requirements.txt
 ├── pyproject.toml
 └── .env.example
@@ -143,6 +143,7 @@ python -m app.cli health
 | `GW_CIRCUIT_KEY_TEMPLATE` | `gw:cb:{provider}:{model}` | 与网关运行时共享的熔断键模板 |
 | `GW_ADMIN_ROLE` | `gateway_admin` | 允许手动干预的角色名 |
 | `GW_ADMIN_TOKEN` | 空（写接口不可用） | 管理写操作的共享密钥；仅从环境变量读取，不落仓库；缺失时 force-open/reset/audit 返回 403 |
+| `GW_ADMIN_TOKEN_PREVIOUS` | 空 | 轮换窗口内的旧密钥；非空时旧令牌仍可通过认证，清空后立即失效 |
 | `GW_AUDIT_LIST_KEY` | `gw:circuit:audit` | 审计 Redis 列表键，最多保留 500 条 |
 | `GW_PROVIDERS_MODE` | `stub` | `stub` 或 `http` |
 | `GW_STUB_CONTROL_ENABLED` | `false` | 是否开放 `/_stub/*` 编程接口（仅测试环境） |
@@ -151,21 +152,30 @@ python -m app.cli health
 
 ## 4. 测试与真实结果
 
-测试需要可用的 PostgreSQL 与 Redis；测试库与 Redis db 与生产隔离：
+测试需要可用的 PostgreSQL 与 Redis；测试库与 Redis db 与生产隔离。推荐显式创建测试库，并把 `DATABASE_URL` 指向它（不要指向 `postgres` 库）：
 
 ```bash
-export DATABASE_URL='postgresql+psycopg://gateway@pg.internal:5432/postgres'
+createdb -h pg.internal -U gateway gw_health_test
+export DATABASE_URL='postgresql+psycopg://gateway@pg.internal:5432/gw_health_test'
 export REDIS_URL='redis://redis.internal:6379/0'
 python -m pytest
 ```
 
-测试会自动创建/重建 `gw_health_test`，使用 Redis `db 15`，每个用例前清空四张表并 `FLUSHDB`；会话结束后删除测试表并再次清空 db 15。**不要把 `REDIS_URL` 指向共享库**。
+即使漏掉 `createdb`，`tests/conftest.py:47-54` 的 `_ensure_database()` 也会连到同一实例的 `postgres` 库检查并在缺失时执行 `create database gw_health_test`；随后 `drop_all/create_all` 重建表。每个用例前只做 `TRUNCATE` 四张表 + `FLUSHDB`（`tests/conftest.py:84-91`），不重建库。会话结束后删除测试表并清空 Redis `db 15`。**不要把 `REDIS_URL` 指向共享库**。
+
+本机复现（先删除测试库，验证 conftest 自动建库；环境无 `createdb` 客户端，用 psycopg 执行同一条 `DROP DATABASE`）：
+
+```text
+dropped gw_health_test
+...........................................................              [100%]
+59 passed in 78.52s (0:01:18)
+```
 
 本机真实运行结果：
 
 ```text
 ........................................................                    [100%]
-56 passed in 57.32s
+59 passed in 78.52s
 ```
 
 关键用例与覆盖点：
@@ -183,6 +193,7 @@ python -m pytest
 | `tests/test_route_integration.py` | 起本地 HTTP 桩厂商：force-open 后 `select_route` 选中备用模型并发出真实 HTTP 调用，主模型厂商调用次数为 0、固定 probe 提示词、max_tokens=1；全部熔断时无候选；`/api/gw/route` 不存在（404） |
 | `tests/test_param_validation.py` | provider/model 白名单：空格、`*`、`..`、斜杠注入均 422，且 Redis 不产生新键 |
 | `tests/test_security.py` | 仅身份头 401、缺 Authorization 401（带 WWW-Authenticate）、Basic 401、错 token 403、正确 token 200 且审计 actor=gateway-admin |
+| `tests/test_usage_attribution.py` | 纯单元（fake session，不连 PG/Redis）：成功/失败探测结果的 `gw.health`、`is_probe=true`、tokens、org/site 为空、created_by |
 
 ## 5. Redis 键设计
 
@@ -317,13 +328,15 @@ POST .../force-open（仅 X-Actor-* 身份头）   -> 401 {"detail":{"code":"mis
 
 ### 7.2 探测用量与配额
 
-每次探测写一行 `gw_usage_record`：`feature_code=gw.health`、`max_tokens=1`、`is_probe=true`、成功/失败与错误码、耗时。用量汇总服务可按 `feature_code + provider + model + created_at` 聚合，无需解析 Redis。`org_id`/`site_id` 在探测场景为空，若平台要求必填，可在 `record_usage` 调用处透传租户上下文。
+每次探测写一行 `gw_usage_record`：`feature_code=gw.health`、`max_tokens=1`、`is_probe=true`、成功/失败与错误码、耗时。用量汇总服务可按 `feature_code + provider + model + created_at` 聚合，无需解析 Redis。`org_id`/`site_id` 在探测场景为空：本服务是平台级运维面，用量按平台账号归集，不写租户上下文，也不参与租户维度查询与展示。
 
 ### 7.3 管理面认证（S2-IAM 对接点）
 
 接口契约：所有管理写操作（force-open、reset）与审计查询要求 `Authorization: Bearer <GW_ADMIN_TOKEN>`。`GW_ADMIN_TOKEN` 只从环境变量读取、不写入仓库与数据库；比较使用 `hmac.compare_digest`，避免时序侧信道。缺失/格式错误返回 401（带 `WWW-Authenticate: Bearer`），不匹配返回 403，服务端未配置返回 403 `admin_auth_not_configured`（默认即不可用，需显式配置后才开放管理面）。
 
 生产由 S2-IAM 在鉴权后解析令牌并注入服务端共享密钥，**本服务不解析 JWT、不信任任何客户端自带身份头**（`X-Actor-Id` / `X-Actor-Role` 一律忽略）。审计操作人固定记为 `gateway-admin`、角色取 `GW_ADMIN_ROLE`；若需记录真实操作人，应在 IAM 侧审计或由网关注入经签名的身份断言后再扩展 `app/security.py`。密钥轮换需重启进程（启动时加载）。
+
+轮换流程：先设 `GW_ADMIN_TOKEN_PREVIOUS=旧值`、`GW_ADMIN_TOKEN=新值` 并重启，旧调用方在窗口内仍可认证（两个值都用 `hmac.compare_digest` 比较）；观察一个发布窗口后清空 `PREVIOUS` 并重启，旧令牌立即 403。只配置 `PREVIOUS` 而不配置 `ADMIN` 时管理面仍视为未配置（403 `admin_auth_not_configured`），不会因残留旧值而开放。
 
 ### 7.4 厂商调用适配器
 
@@ -335,6 +348,7 @@ POST .../force-open（仅 X-Actor-* 身份头）   -> 401 {"detail":{"code":"mis
 | --- | --- | --- | --- |
 | 每 60 秒对每个启用模型探测，固定提示词、max_tokens=1 | `app/probes.py:130` `run_once`、`app/probes.py:151` `_probe_one`、`app/main.py:43` 调度器启动 | `test_probe_round.py::test_round_probes_every_enabled_model_with_minimal_call`、`test_probe_scheduler.py` | passed |
 | 探测用量计入 `feature_code=gw.health` | `app/usage.py:14` `record_usage`、`app/probes.py:208` `_flush_usage` | `test_probe_round.py::test_round_probes_every_enabled_model_with_minimal_call`、`test_health_api.py::test_usage_summary_filters_probe_feature` | passed |
+| 探测用量归属（单元测试，不连真库） | `app/usage.py:14` `record_usage`、`app/probes.py:208` `_flush_usage` | `test_usage_attribution.py::test_probe_outcome_maps_to_platform_health_usage`、`::test_failed_probe_still_records_health_usage_with_error_code`（fake session，无 PG/Redis） | passed；`feature_code=gw.health`、`is_probe=true`、`max_tokens=1`、tokens 2、org/site 为空 |
 | 可按厂商关闭探测，且不产生用量 | `app/probes.py:103` `list_targets`、`app/config.py:39` 环境开关、`gw_provider.probe_enabled` | `test_probe_round.py::test_provider_switch_skips_probing_and_usage`、`::test_environment_switch_disables_provider` | passed |
 | 探测失败不崩溃，下一轮继续 | `app/probes.py:172-180` 异常归一化 | `test_probe_round.py::test_failure_is_recorded_and_next_round_continues`、`::test_timeout_is_recorded_as_error_code` | passed |
 | Redis 存最近延迟、5 分钟错误率、最近错误码 | `app/health_metrics.py:28` `record_probe`、`:65` `read_probe_health` | `test_metrics.py`、`test_health_api.py::test_providers_endpoint_reports_probe_measurements` | passed |
@@ -408,6 +422,7 @@ curl -s -X POST "$GW_BASE/api/gw/circuits/atlas/atlas-mini/reset" \
 - **自动熔断不在本单范围**：本单负责探测、查询与手动干预；阈值触发的自动开断由网关运行时（2137）写入共享键。两服务同时写同一键时需要约定以谁为准，联调阶段需确认。
 - **无样本时错误率为 null**：前端/告警需把 `null` 当作“未知”，不要按 0 处理。
 - **认证是共享密钥**：写接口只认 `Authorization: Bearer <GW_ADMIN_TOKEN>`，不解析 JWT、不接受客户端身份头；密钥只从环境变量读取、不落仓库，轮换需重启。若密钥泄露，任何能直达管理面的人都能手动熔断，必须限制管理面网络暴露并由 S2-IAM 侧审计真实操作人。
+- **平台级运维面，不是租户数据面**：本服务只处理厂商/模型级健康指标与熔断状态，不存储、不返回任何 org 维度的业务数据；`gw_usage_record` 的 org/site 字段按平台账号写（探测行为空），不参与本服务的查询与展示。
 - **不承担用户流量**：本服务没有对外路由端点，不接收用户 prompt 或用户内容，探测与路由演示只用固定合成提示词；不做重试、配额与计费。生产路由仍归网关核心（2137）。
 - **键名长度**：provider/model 白名单限长 64 字符，超长配置无法通过手动干预接口操作（需先改配置）。
 - **HTTP 适配器超时**：`HttpProvider` 客户端固定 10 秒，探测层再用 `GW_PROBE_TIMEOUT_SECONDS` 收紧；两者不一致时以更短者为准。

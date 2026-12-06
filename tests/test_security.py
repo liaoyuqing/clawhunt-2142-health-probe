@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+from fastapi.testclient import TestClient
 from sqlalchemy import select
 
+from app.main import create_app
 from app.models import CircuitAudit
 
 
@@ -62,3 +64,21 @@ def test_configured_bearer_token_authorises_write(client, seed, admin_headers):
     assert len(rows) == 1
     assert rows[0].actor == "gateway-admin"
     assert rows[0].actor_role == "gateway_admin"
+
+
+def test_previous_token_is_accepted_during_rotation_window(settings, stub_registry):
+    settings.admin_token = "rotated-new-token"
+    settings.admin_token_previous = "rotated-old-token"
+    app = create_app(settings=settings, registry=stub_registry)
+    old = {"Authorization": "Bearer rotated-old-token"}
+    new = {"Authorization": "Bearer rotated-new-token"}
+
+    with TestClient(app) as rotating:
+        assert rotating.get("/api/gw/circuits/audit", headers=old).status_code == 200
+        assert rotating.get("/api/gw/circuits/audit", headers=new).status_code == 200
+
+        settings.admin_token_previous = ""
+        stale = rotating.get("/api/gw/circuits/audit", headers=old)
+        assert stale.status_code == 403
+        assert stale.json()["detail"]["code"] == "invalid_admin_token"
+        assert rotating.get("/api/gw/circuits/audit", headers=new).status_code == 200

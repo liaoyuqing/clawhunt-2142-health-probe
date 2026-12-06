@@ -82,7 +82,12 @@ def redis_client() -> Iterator[redis_lib.Redis]:
 
 
 @pytest.fixture(autouse=True)
-def clean_state(db_engine: Engine, redis_client: redis_lib.Redis) -> Iterator[None]:
+def clean_state(request: pytest.FixtureRequest) -> Iterator[None]:
+    if request.node.get_closest_marker("unit"):
+        yield
+        return
+    db_engine: Engine = request.getfixturevalue("db_engine")
+    redis_client: redis_lib.Redis = request.getfixturevalue("redis_client")
     with db_engine.begin() as connection:
         connection.execute(
             text("TRUNCATE gw_circuit_audit, gw_usage_record, gw_model, gw_provider CASCADE")
