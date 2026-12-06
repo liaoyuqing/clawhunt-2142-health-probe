@@ -60,6 +60,8 @@ pip install -r requirements.txt
 ### 2.2 准备 PostgreSQL 与 Redis
 
 ```bash
+export DATABASE_URL='postgresql+psycopg://gateway@pg.internal:5432/gateway_health'
+export REDIS_URL='redis://redis.internal:6379/0'
 createdb gateway_health
 python -m alembic upgrade head
 ```
@@ -83,8 +85,6 @@ python -m app.cli seed
 ### 2.4 启动服务
 
 ```bash
-export DATABASE_URL='postgresql+psycopg://gateway@pg.internal:5432/gateway_health'
-export REDIS_URL='redis://redis.internal:6379/0'
 export GW_PROVIDERS_MODE=stub
 export GW_PROBE_ENABLED=true
 uvicorn app.main:app --port 8000
